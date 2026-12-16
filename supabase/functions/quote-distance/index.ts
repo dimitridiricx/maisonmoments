@@ -5,8 +5,9 @@
 //  -> { "km": 12.4, "zone": "free" | "extra" | "out", "surcharge": 0 }
 //
 // Het vertrekpunt staat enkel als geheim in Supabase (ORIGIN_LAT/ORIGIN_LNG)
-// en wordt nooit teruggestuurd. Adressen worden omgezet via Photon
-// (OpenStreetMap); vraag niet per toetsaanslag op (de website vraagt pas
+// en wordt nooit teruggestuurd. Adressen worden omgezet via de Vlaamse
+// geolocatiedienst (Vlaanderen + Brussel), met Photon (OpenStreetMap) als
+// terugval voor de rest; vraag niet per toetsaanslag op (de website vraagt pas
 // na het invullen van het adres).
 //
 // Geheimen: ORIGIN_LAT, ORIGIN_LNG, ALLOWED_ORIGINS (komma-gescheiden),
@@ -39,9 +40,22 @@ function haversine(lat1: number, lon1: number, lat2: number, lon2: number) {
 
 const USER_AGENT = "MaisonMoments-reservaties/1.0 (info@maisonmoments.be)";
 
-// Adres -> coördinaten via Photon (OpenStreetMap-gegevens), beperkt tot België.
-// Nominatim is geen optie: dat blokkeert de servers van Supabase (403).
-async function geocode(address: string): Promise<{ lat: number; lon: number } | null> {
+type Point = { lat: number; lon: number };
+
+// 1) Officiële geolocatiedienst van de Vlaamse overheid (adressenregister):
+//    gratis, geen sleutel, dekt Vlaanderen en Brussel.
+async function geocodeVlaanderen(address: string): Promise<Point | null> {
+  const q = new URLSearchParams({ q: address, c: "1" });
+  const res = await fetch(`https://geo.api.vlaanderen.be/geolocation/v4/Location?${q}`, { headers: { "User-Agent": USER_AGENT } });
+  if (!res.ok) throw new Error(`Geolocation Vlaanderen ${res.status}`);
+  const loc = (await res.json()).LocationResult?.[0]?.Location;
+  if (!loc || !Number.isFinite(loc.Lat_WGS84) || !Number.isFinite(loc.Lon_WGS84)) return null;
+  return { lat: Number(loc.Lat_WGS84), lon: Number(loc.Lon_WGS84) };
+}
+
+// 2) Terugval voor de rest van België: Photon (OpenStreetMap-gegevens).
+//    Let op: Photon en Nominatim blokkeren de servers van Supabase vaak (403).
+async function geocodePhoton(address: string): Promise<Point | null> {
   const q = new URLSearchParams({ q: address, limit: "1", bbox: "2.5,49.45,6.45,51.55" });
   const res = await fetch(`https://photon.komoot.io/api/?${q}`, { headers: { "User-Agent": USER_AGENT } });
   if (!res.ok) throw new Error(`Photon ${res.status}`);
@@ -49,6 +63,26 @@ async function geocode(address: string): Promise<{ lat: number; lon: number } | 
   if (!feature) return null;
   const [lon, lat] = feature.geometry.coordinates;
   return { lat: Number(lat), lon: Number(lon) };
+}
+
+// Adres -> coördinaten. Geeft null als geen enkele dienst het adres vindt.
+// Gooit enkel een fout als de Vlaamse dienst faalt én Photon ook.
+async function geocode(address: string): Promise<Point | null> {
+  let vlError: unknown = null;
+  try {
+    const point = await geocodeVlaanderen(address);
+    if (point) return point;
+  } catch (err) {
+    vlError = err;
+    console.error(err);
+  }
+  try {
+    return await geocodePhoton(address);
+  } catch (err) {
+    console.error(err);
+    if (vlError) throw err;  // beide diensten onbereikbaar
+    return null;             // Vlaanderen vond niets, Photon geblokkeerd: behandel als niet gevonden
+  }
 }
 
 async function settings() {
